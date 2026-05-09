@@ -45,7 +45,7 @@ ollama pull qwen3-coder:30b
 ### 2. Clone and set up a Python environment
 
 ```bash
-git clone <repo-url> souschef
+git clone https://github.com/zerber0s/souschef.git
 cd souschef
 python3 -m venv .venv
 source .venv/bin/activate # macOS/Linux
