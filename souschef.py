@@ -1332,8 +1332,11 @@ def extract_blob(user_input: str, recipe: list) -> str:
     return user_input
 
 
-def build_cyberchef_url(recipe: list, input_data: str = "") -> str:
-    """Construct a CyberChef URL with the recipe and optional input pre-loaded."""
+def build_cyberchef_url(recipe: list, input_data: str = "", base: str = CYBERCHEF_BASE) -> str:
+    """Construct a CyberChef URL with the recipe and optional input pre-loaded.
+    `base` defaults to the public hosted CyberChef but can be overridden (typically
+    via the `--cyberchef` CLI flag) to point at a self-hosted instance for
+    air-gapped or high-sensitivity engagements."""
     recipe_str  = json.dumps(recipe)
     recipe_enc  = urllib.parse.quote(recipe_str, safe="")
 
@@ -1343,7 +1346,9 @@ def build_cyberchef_url(recipe: list, input_data: str = "") -> str:
     else:
         input_part = ""
 
-    return f"{CYBERCHEF_BASE}#recipe={recipe_enc}{input_part}"
+    if not base.endswith("/"):
+        base = base + "/"
+    return f"{base}#recipe={recipe_enc}{input_part}"
 
 
 def validate_recipe_static(recipe: list) -> list:
@@ -1736,6 +1741,7 @@ def print_recipe(recipe: list):
 def main():
     parser = argparse.ArgumentParser(description="SousChef - AI-powered CyberChef recipe generator for DFIR deobfuscation")
     parser.add_argument("--model",    default=DEFAULT_MODEL, help=f"Ollama model to use (default: {DEFAULT_MODEL})")
+    parser.add_argument("--cyberchef", default=CYBERCHEF_BASE, metavar="URL", help=f"CyberChef base URL — point at a self-hosted instance for air-gapped use (default: {CYBERCHEF_BASE})")
     parser.add_argument("--input",    help="Obfuscated input string (or omit to read from stdin)")
     parser.add_argument("--file",     help="Read obfuscated input from a file")
     parser.add_argument("--no-url",   action="store_true", help="Don't generate CyberChef URL")
@@ -1821,7 +1827,7 @@ def main():
         # CyberChef tab to read it.
         print_comment_notice(recipe)
     elif not args.no_url:
-        url = build_cyberchef_url(recipe, blob)
+        url = build_cyberchef_url(recipe, blob, base=args.cyberchef)
 
         copied = (not args.no_copy) and copy_to_clipboard(url)
         opened = False

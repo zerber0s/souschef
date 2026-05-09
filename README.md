@@ -7,8 +7,8 @@ AI-powered CyberChef recipe generator for DFIR deobfuscation. Send obfuscated in
 ```
 $ python3 souschef.py --help
 
-usage: souschef.py [-h] [--model MODEL] [--input INPUT] [--file FILE]
-                   [--no-url] [--validate] [-v] [--print-json]
+usage: souschef.py [-h] [--model MODEL] [--cyberchef URL] [--input INPUT]
+                   [--file FILE] [--no-url] [--validate] [-v] [--print-json]
                    [--save-json PATH] [--no-copy] [--open]
 
 SousChef - AI-powered CyberChef recipe generator for DFIR deobfuscation
@@ -16,6 +16,8 @@ SousChef - AI-powered CyberChef recipe generator for DFIR deobfuscation
 options:
   -h, --help        show this help message and exit
   --model MODEL     Ollama model to use (default: qwen3-coder:30b)
+  --cyberchef URL   CyberChef base URL — point at a self-hosted instance for
+                    air-gapped use (default: https://gchq.github.io/CyberChef/)
   --input INPUT     Obfuscated input string (or omit to read from stdin)
   --file FILE       Read obfuscated input from a file
   --no-url          Don't generate CyberChef URL
@@ -26,6 +28,93 @@ options:
   --save-json PATH  Write the raw recipe JSON to PATH
   --no-copy         Don't copy the CyberChef URL to clipboard
   --open            Open the CyberChef URL in your default browser
+```
+
+## Quick start
+
+Requires Python 3.10+ and a running Ollama instance on `localhost:11434` (the default — `ollama serve` starts it). Only external Python dependency is `requests`; everything else is stdlib.
+
+### 1. Install Ollama and pull the default model
+
+One-time setup. See [ollama.com](https://ollama.com) for platform-specific install instructions.
+
+```bash
+ollama pull qwen3-coder:30b
+```
+
+### 2. Clone and set up a Python environment
+
+```bash
+git clone <repo-url> souschef
+cd souschef
+python3 -m venv .venv
+source .venv/bin/activate # macOS/Linux
+# .venv\Scripts\activate for Windows PowerShell
+pip install -r requirements.txt
+```
+
+### 3. Run on a sample
+
+```bash
+python3 souschef.py --file path/to/payload.txt --open
+```
+
+## Examples
+
+### Decode a file and open in browser
+
+The typical case — point SousChef at a saved sample, have the recipe URL open in CyberChef automatically:
+
+```bash
+python3 souschef.py --file payload.ps1 --open
+```
+
+### Pipe input via stdin
+
+Useful when chaining from other tools, e.g. extracting blobs from logs:
+
+```bash
+cat payload.ps1 | python3 souschef.py
+```
+
+### Provide a literal string inline
+
+For one-liners or pasted snippets where you don't want to drop to a file first:
+
+```bash
+python3 souschef.py --input 'powershell -enc SQBFAFgA...'
+```
+
+### Point at a self-hosted CyberChef
+
+For air-gapped or high-sensitivity engagements, run a local CyberChef instance and target it instead of the public host:
+
+```bash
+python3 souschef.py --cyberchef http://localhost:8000/CyberChef/ --file payload.ps1 --open
+```
+
+### Swap to a different Ollama model
+
+Any Ollama-served model works — smaller for speed on lighter hardware, larger if you need it for deeply nested chains:
+
+```bash
+python3 souschef.py --model llama3.1:70b --file payload.ps1
+```
+
+### Emit raw recipe JSON
+
+Skip URL generation entirely; useful for piping into other tooling or scripting integrations:
+
+```bash
+python3 souschef.py --file payload.ps1 --print-json --no-url
+```
+
+### Run extra static validation
+
+Deeper checks beyond the default catalog lookup — arg shapes, regex compile, AES key length, etc.:
+
+```bash
+python3 souschef.py --validate --file payload.ps1
 ```
 
 ## Local LLM model
