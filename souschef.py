@@ -26,18 +26,23 @@ _TTY     = sys.stdout.isatty()
 # entries here; compute_confidence() reads them at the end of the run.
 _SIGNALS: list = []
 
-def _signal(name: str, impact: int, msg: str, action: str | None = None) -> None:
+def _signal(name: str, impact: int, msg: str, action: str | None = None, summary: str | None = None) -> None:
     """
     Record a confidence signal. `impact` is points added to the 100-point baseline
     (negative = problem). `action` is an optional short imperative that maps the
     diagnostic to a concrete fix the analyst can apply in CyberChef without
     re-running SousChef (e.g. "Disable op 3 (Decode text)"). Surfaced separately
-    by print_confidence as a "Next steps" section. Also surfaces as [INFO] when
-    --verbose.
+    by print_confidence as a "Next steps" section.
+
+    `summary` is an optional terse label rendered in place of `msg` in the
+    confidence list. Use it on positive signals where the analyst doesn't need
+    the full explanation — keeping the section visually tight. The full `msg`
+    is still recorded and surfaces in --verbose mode (the confidence list
+    expands each signal to its full `msg` instead of `summary`). Negative
+    signals should usually leave `summary` unset because the analyst needs the
+    explanation to act on them.
     """
-    _SIGNALS.append({"name": name, "impact": impact, "msg": msg, "action": action})
-    if _VERBOSE:
-        print(f"[INFO] {msg}")
+    _SIGNALS.append({"name": name, "impact": impact, "msg": msg, "action": action, "summary": summary})
 
 def _c(code: str, s: str) -> str:
     return f"\033[{code}m{s}\033[0m" if _TTY else s
@@ -116,6 +121,8 @@ KNOWN_OPS = {
     "DES Decrypt", "DES Encrypt",
     "Triple DES Decrypt", "Triple DES Encrypt",
     "Vigenere Decode", "Vigenere Encode",
+    "ChaCha", "Salsa20", "ChaCha20Poly1305",
+    "RSA Decrypt", "RSA Encrypt", "Substitute",
 
     "Decode text", "Encode text",
 
@@ -208,9 +215,15 @@ If an operation takes no arguments, use an empty object: {"op": "Gunzip", "args"
    - RC4 / ARC4 class or function with a key/passphrase variable → RC4 op
    - AesCryptoServiceProvider / AesManaged with CBC/ECB mode → AES Decrypt op
    - When AES is present: $key and $iv are crypto material extracted separately; only $enc (the ciphertext) is the input blob
+   - ChaCha20 / Salsa20 stream cipher (`[ChaCha20Helper]::Decrypt(...)`, `[Salsa20]::...`, BouncyCastle `ChaChaEngine` / `Salsa20Engine`, or any `Decrypt($data, $key, $nonce)`-shaped call where $key is 32 bytes and $nonce is 8/12 bytes) → CyberChef's `ChaCha` op (with `rounds="20"` for ChaCha20, `"12"` for ChaCha12, `"8"` for ChaCha8) or `Salsa20` op. Key and nonce can be passed as Base64 toggleStrings directly (no manual base64→hex conversion needed); $data is the ciphertext blob (input to recipe). Args order: `[key_toggle, nonce_toggle, counter, rounds, input_format, output_format]`. Counter is usually 0; input/output usually "Raw". For ChaCha20-Poly1305 AEAD, use `ChaCha20Poly1305` instead.
+   - RSA decryption (`RSACryptoServiceProvider.Decrypt(...)`, `[RSA]::Decrypt`, BouncyCastle `RsaEngine`, OpenSSL `RSA_private_decrypt`, OAEP/PKCS1 padding mentions) → `RSA Decrypt` op. The PEM-formatted private key from the source (look for `-----BEGIN RSA PRIVATE KEY-----` blocks or `[Convert]::FromBase64String`-decoded DER) goes in as the key arg; ciphertext is the input blob. Padding mode (`OAEP`/`PKCS1`) is a separate arg. Less common than AES/ChaCha — most often seen in nation-state samples that wrap a stage-2 symmetric key in RSA.
+   - Per-character substitution / translation table that ISN'T base64 (e.g., a custom homophonic cipher with arbitrary char→char mapping, or `tr`-style transformations not tied to base64 alphabet) → `Substitute` op (args: source-alphabet string, target-alphabet string — straightforward 1:1 char mapping). NOTE: for custom-alphabet *base64*, do NOT use `Substitute` — `From Base64`'s `alphabet` parameter handles that natively in one op (see the dedicated example below). Reserve `Substitute` for non-base64 cases.
    - IEX / Invoke-Expression = execution sink, NOT an operation, do not add it as a step
    - [char]NNN+[char]NNN+... pattern = decimal charcode obfuscation → Regular expression to extract numbers, then From Charcode
+   - $arr = @(N,N,N,...); $arr | ForEach-Object { [char]($_ [-bxor $k]) } pattern = decimal byte array, often with a per-element XOR loop. Same handling as `[char]NNN+...` (Regular expression `\\d+` → From Charcode) but DON'T forget From Charcode — the regex output is decimal text, and digits 0-9 are valid base64 characters, so skipping From Charcode and going straight to From Base64 will silently produce garbage. If a `bxor`/`-bxor` is applied to the array elements, add the XOR op after From Charcode (XOR the bytes, not the digits)
+   - `&#NNN;` / `&#xNNN;` / `&amp;`-style HTML entities (often with `WebUtility::HtmlDecode` or `HttpUtility::HtmlDecode` in the source) → `From HTML Entity` op (one step, handles decimal, hex, and named entities). DO NOT manually unroll with `Regular expression` + `From Charcode` — that chain is fragile (capture-group vs full-match output-format mistakes silently produce NUL bytes) and `From HTML Entity` exists specifically for this
    - $s.Replace('X','Y').Replace('A','B')... pattern = string substitution obfuscation → one Find / Replace op per substitution in order, then From Base64
+   - Paired 64-char alphabet variables (`$std`/`$norm`/`$alphabet`/`$custom_b64`) used in a per-character lookup loop (`$map[$std[$i]] = $norm[$i]`, then `$data | %{ $map[$_] }`) = custom-alphabet base64 → ONE op: `From Base64` with the CUSTOM alphabet (the source's `$std`) as its `alphabet` arg. CyberChef's `From Base64` accepts either a range expression (default `A-Za-z0-9+/=`) or an explicit 64-char ordered string. Do NOT use Find / Replace for this — Find / Replace is string matching, not per-character translation; it silently does nothing on a 64-char find pattern that never appears literally in the input
    - $a + $b + $c... or 'X' + 'Y' + 'Z'... pattern = PowerShell string concatenation. INSPECT the segments before deciding the recipe: if joined segments read as plaintext PowerShell (commands, URLs, quoted args), the deobfuscation IS the joined plaintext — use Regular expression to extract quoted strings then Find / Replace ops to clean up. Do NOT add From Base64 unless the joined segments are clearly base64-character-only (no spaces, parens, dots, slashes).
    - &($a+$b) or &($variable) = obfuscated execution sink, NOT an operation
 3. PowerShell -EncodedCommand / -enc blobs are ALWAYS UTF-16LE base64. The recipe for the outer layer is ALWAYS these two ops in sequence:
@@ -262,6 +275,10 @@ These patterns are wrong nearly 100% of the time. Do not produce them.
 8. **ROT13 is recognizable from arithmetic, not from a "ROT13" keyword.** When you see character-code math like `(([int]$_ - 65) + 13) % 26` or `(([int]$_ - 97) + 13) % 26` — the `+ 13) % 26` pattern operating on letters — that IS ROT13. Add the `ROT13` op (it's its own inverse). Common placement: between the Regular expression that extracts the rot13'd base64 and the From Base64 that decodes it. Without ROT13 in the recipe, the From Base64 will decode shifted alphabet chars and produce garbage that breaks every downstream op (Gunzip will fail, XOR will run on nothing).
 
 9. **URL-encoded blobs (`%3D`, `%2F`, `%2B` in the input)** = URL Decode is the FIRST op. `%3D` is `=`, `%2F` is `/`, `%2B` is `+` — all base64 characters that got percent-encoded somewhere in transit (HTTP capture, URL parameter, etc.). Add `URL Decode` before any base64 decoding.
+
+11. **HTML entities (`&#NNN;`, `&#xNNN;`, `&amp;` in the input) → `From HTML Entity`, NOT a manual `Regular expression` + `From Charcode` unroll.** If you see decimal/hex/named HTML entities (often hinted by `WebUtility::HtmlDecode` or `HttpUtility::HtmlDecode` in the source), `From HTML Entity` is one op and handles all variants. The manual approach is fragile: a regex like `&#([0-9]+);` paired with output format "List matches" returns the full match (`&#73;`) not the capture group (`73`), and `From Charcode` then parses `&#73;` as a number, fails silently, and emits NUL bytes — the analyst sees a row of `NULNULNUL...` instead of decoded text. Use `From HTML Entity`.
+
+12. **Custom-alphabet base64 → use `From Base64`'s `alphabet` parameter, NOT `Find / Replace`.** `Find / Replace` is string/regex matching, not per-character translation. Emitting `Find: "ZYXWVUTSRQ..."` (64 chars) and `Replace: "ABCDEFGHIJ..."` (64 chars) makes the op fire ONLY when the entire 64-char sequence appears literally in the input — which it never does. The op silently no-ops, and the subsequent `From Base64` decodes the original scrambled string into garbage. Souschef's confidence will be HIGH because all ops are valid and the recipe is structurally sound, but the output is wrong. The right approach is one op: `From Base64` with `alphabet` set to the custom 64-char ordered string from the source.
 
 ## Example: base64+gzip PowerShell dropper (New-Object pattern)
 Input: $d = [System.Convert]::FromBase64String("H4sIAAAAAAAA/..."); $ms = New-Object System.IO.MemoryStream(,$d); $gs = New-Object System.IO.Compression.GzipStream($ms,[System.IO.Compression.CompressionMode]::Decompress); $sr = New-Object System.IO.StreamReader($gs); IEX $sr.ReadToEnd()
@@ -321,6 +338,27 @@ Recipe:
   {"op": "From Base64", "args": {"alphabet": "A-Za-z0-9+/=", "remove_non_alphabet_chars": true, "strict_mode": false}}
 ]
 
+## Example: Custom-alphabet base64 (paired $std/$norm alphabets, per-char translation)
+Input:
+$data = 'HFEBRXsLACxgG7QjADM9RV4owX4CADQWyTooymJkOpIew74hy7UpF6IbzD4mPXwlwSIdLr1eNGZfNGZfNGJfMGFeB6EawT0gC7R7MX4dxaVmPJ=='
+$std  = 'ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkjihgfedcba9876543210+/'
+$norm = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+$map  = @{}
+for ($i = 0; $i -lt 64; $i++) { $map[$std[$i]] = $norm[$i] }
+$translated = -join ($data.ToCharArray() | ForEach-Object { $map[$_] })
+IEX ([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($translated)))
+
+Reasoning: This is custom-alphabet base64 — the encoder used a non-standard 64-character ordering (`$std`) that it later translates back to the standard ordering (`$norm`) before decoding. The signature is a paired pair of 64-char alphabet strings used in a per-character lookup loop (`$map[$std[$i]] = $norm[$i]`).
+
+Do NOT use `Find / Replace` to undo this. Find / Replace does string/regex matching, not per-character translation — emitting `Find: "ZYXWVUTSRQPONMLKJ..."` and `Replace: "ABCDEFGHIJKLM..."` only fires when the entire 64-char sequence appears literally in the input, which it never does. The op silently does nothing and the subsequent `From Base64` decodes the original scrambled string into garbage.
+
+The right tool is `From Base64`'s built-in `alphabet` parameter. CyberChef's `From Base64` accepts EITHER a range expression like `"A-Za-z0-9+/="` (the default) OR an explicit 64-char ordered string — pass the CUSTOM alphabet (`$std`) and CyberChef does the per-character translation and base64 decoding in one step. One op total.
+
+Recipe:
+[
+  {"op": "From Base64", "args": {"alphabet": "ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkjihgfedcba9876543210+/", "remove_non_alphabet_chars": true, "strict_mode": false}}
+]
+
 ## Example: PowerShell [char] decimal charcode concatenation
 Input: $c = [char]73+[char]69+[char]88+[char]32+[char]40+[char]78+[char]101+[char]119...
 &($a+$b) $c
@@ -332,6 +370,50 @@ Recipe:
 [
   {"op": "Regular expression", "args": ["User defined", "\\d+", true, true, false, false, false, false, "List matches"]},
   {"op": "From Charcode", "args": ["Line feed", 10]}
+]
+
+## Example: Decimal byte array + XOR loop + base64 + gzip (phishing macro loader)
+Input:
+$a = @(100,24,95,101,109,110,7,30,3,30,71,111,3,3,98,28,70,122,...)
+$x = 0x2C
+$s = -join($a | ForEach-Object { [char]($_ -bxor $x) })
+$b = [Convert]::FromBase64String($s)
+$ms = New-Object System.IO.MemoryStream(,$b)
+$gz = New-Object System.IO.Compression.GzipStream($ms,[System.IO.Compression.CompressionMode]::Decompress)
+$sr = New-Object System.IO.StreamReader($gz)
+IEX $sr.ReadToEnd()
+
+Reasoning: This is structurally different from the `[char]NNN+[char]NNN+...` concat pattern above — the decimals live in a `@(N,N,N)` array and are processed via `| ForEach-Object { [char]($_ -bxor $k) }`, with the XOR'd result then `-join`'d into a base64 STRING which is then `FromBase64String`'d and gunzipped. Five layers in order:
+1. Regular expression `(?<=[(,])\\s*\\d+\\s*(?=[,)])` to extract ONLY the array elements (digits surrounded by `(`/`,` on the left and `,`/`)` on the right). **Do NOT use a bare `\\d+`** — it will also match incidental digits in surrounding code (`0x2C` hex literals, `FromBase64String`, etc.) and add a few spurious bytes that corrupt the base64 length downstream. Use "List matches" output.
+2. From Charcode (Base 10) to convert those decimals to bytes — this step is easy to forget. Without it, the next op operates on the digit-string text, and since digits 0-9 are valid base64 chars, `From Base64` will silently produce garbage and the recipe fails downstream.
+3. XOR with the single-byte key from `$x = 0x2C` — the XOR is BEFORE the base64 decode here, because the source XORs the bytes to PRODUCE the base64 string, and we have to undo that XOR to recover it.
+4. From Base64 of the now-clean base64 string.
+5. Gunzip.
+
+Recipe:
+[
+  {"op": "Regular expression", "args": ["User defined", "(?<=[(,])\\s*\\d+\\s*(?=[,)])", true, true, false, false, false, false, "List matches"]},
+  {"op": "From Charcode", "args": ["Line feed", 10]},
+  {"op": "XOR", "args": [{"option": "Hex", "string": "2C"}, "Standard", false]},
+  {"op": "From Base64", "args": {"alphabet": "A-Za-z0-9+/=", "remove_non_alphabet_chars": true, "strict_mode": false}},
+  {"op": "Gunzip", "args": {}}
+]
+
+## Example: HTML decimal entity decoding (HtmlDecode source hint)
+Input:
+$encoded = '&#73;&#69;&#88;&#32;&#40;&#78;&#101;&#119;&#45;&#79;&#98;&#106;&#101;&#99;&#116;&#32;&#78;&#101;&#116;...'
+$decoded = [System.Net.WebUtility]::HtmlDecode($encoded)
+IEX $decoded
+
+Reasoning: The pattern `&#NNN;` (decimal HTML entities) maps directly to CyberChef's `From HTML Entity` op — that op handles `&#NNN;` (decimal), `&#xNNN;` (hex), and named entities (`&amp;`, `&lt;`, etc.) in one step. The source code hint `WebUtility::HtmlDecode` is a tell — it's the .NET API specifically for this, and `From HTML Entity` is the CyberChef equivalent.
+
+DO NOT manually unroll HTML entities with `Regular expression` + `From Charcode`. That chain is fragile: a regex like `&#([0-9]+);` with output format "List matches" returns the FULL MATCH (`&#73;`, `&#69;`, ...) not the capture group, and `From Charcode` then tries to parse `&#73;` as a base-10 number, fails silently, and emits NULs. `From HTML Entity` is one op, handles all entity variants, and never has this problem.
+
+The op decodes entities in-place — the surrounding PowerShell text passes through unchanged, which is fine; the decoded `$encoded` variable becomes readable. If you want to isolate JUST the decoded payload, add a `Regular expression` op after `From HTML Entity` to extract the now-readable quoted string content.
+
+Recipe:
+[
+  {"op": "From HTML Entity", "args": []}
 ]
 
 ## Example: AES-CBC encrypted PowerShell payload
@@ -355,6 +437,29 @@ Recipe:
 [
   {"op": "From Base64", "args": {"alphabet": "A-Za-z0-9+/=", "remove_non_alphabet_chars": true, "strict_mode": false}},
   {"op": "AES Decrypt", "args": [{"option": "Hex", "string": "5a65726265726f734b65793132333435"}, {"option": "Hex", "string": "5a65726265726f734956313233343536"}, "CBC", "Raw", "Raw", {"option": "Hex", "string": ""}]}
+]
+
+## Example: ChaCha20 stream-cipher stager
+Input:
+$key   = [Convert]::FromBase64String('Sj8uHYx7allINyYVBA8eLUo/Lh2Me2pZSDcmFQQPHi0=')
+$nonce = [Convert]::FromBase64String('obLD1OX2BxgpMKGy')
+$data  = [Convert]::FromBase64String('RzQx7PMyCg8REOiWDpy8lDKz5DOo/yPV3E/FPaS13GYR98/SNOHc/bfvvee2koi+DV9GDj1kdgFrixPAqEiGVJjjqfTxkohaQZbrNGOygcVPQ44=')
+$pt = [ChaCha20Helper]::Decrypt($data, $key, $nonce)
+IEX ([System.Text.Encoding]::UTF8.GetString($pt))
+
+Reasoning: ChaCha20 stream cipher. CyberChef has a `ChaCha` op (the same op handles ChaCha20, ChaCha12, ChaCha8 via the rounds parameter). Three base64 values:
+- $key (32 bytes, 256-bit key) — passed as Base64 toggleString directly, no manual base64→hex conversion needed
+- $nonce (12 bytes for IETF ChaCha20, or 8 bytes for original spec) — also Base64 toggleString
+- $data — the ciphertext blob; this is the recipe's input
+
+Recipe is two ops: `From Base64` to decode the data blob into raw bytes, then `ChaCha` with the key/nonce as Base64 toggleStrings, counter=0, rounds="20", input format "Raw", output format "Raw". The "20" rounds value indicates ChaCha20 (as opposed to ChaCha12 / ChaCha8 — rounds = "12" / "8").
+
+For ChaCha20-Poly1305 AEAD samples (where there's an additional auth tag), use the `ChaCha20Poly1305` op instead. For Salsa20 (different cipher), use the `Salsa20` op (similar arg shape).
+
+Recipe:
+[
+  {"op": "From Base64", "args": ["A-Za-z0-9+/=", true, false]},
+  {"op": "ChaCha", "args": [{"option": "Base64", "string": "Sj8uHYx7allINyYVBA8eLUo/Lh2Me2pZSDcmFQQPHi0="}, {"option": "Base64", "string": "obLD1OX2BxgpMKGy"}, 0, "20", "Raw", "Raw"]}
 ]
 
 ## Example: Invoke-Obfuscation COMPRESS (reversed base64 + DeflateStream)
@@ -651,9 +756,32 @@ def parse_recipe(raw: str) -> list | None:
                                                        4 if repaired[last_complete:].startswith('true') or repaired[last_complete:].startswith('null') else
                                                        2)]
             repaired = repaired.rstrip().rstrip(',')
-            open_braces   = repaired.count('{') - repaired.count('}')
-            open_brackets = repaired.count('[') - repaired.count(']')
-            repaired += '}' * open_braces + ']' * open_brackets
+            # Stack-aware closer append: nested JSON like `[{"args":[{}]}]`
+            # closes in mixed order (`}]}]`), not "all `}` then all `]`".
+            # Walk the truncated string respecting string boundaries and
+            # escapes, build a stack of opens, then close in LIFO order.
+            stack: list = []
+            in_str = False
+            esc_next = False
+            for ch in repaired:
+                if esc_next:
+                    esc_next = False
+                    continue
+                if in_str:
+                    if ch == '\\':
+                        esc_next = True
+                    elif ch == '"':
+                        in_str = False
+                    continue
+                if ch == '"':
+                    in_str = True
+                elif ch in '{[':
+                    stack.append(ch)
+                elif ch == '}' and stack and stack[-1] == '{':
+                    stack.pop()
+                elif ch == ']' and stack and stack[-1] == '[':
+                    stack.pop()
+            repaired += ''.join('}' if c == '{' else ']' for c in reversed(stack))
             _signal("json_repair_truncated", -20, "Repaired truncated JSON (model output cut off)")
             try:
                 parsed = json.loads(repaired)
@@ -738,14 +866,26 @@ def normalize_recipe_args(recipe: list) -> list:
                     step["args"] = [make_toggle(passphrase, "UTF8"), in_fmt, out_fmt]
 
         # ── From Base64 ──────────────────────────────────────────────────────
-        # Correct: {"alphabet": "A-Za-z0-9+/=", "remove_non_alphabet_chars": true, "strict_mode": false}
-        # Also accepted as positional: ["A-Za-z0-9+/=", true, false]
+        # CyberChef's URL parser requires POSITIONAL args here, not named.
+        # Named-object args silently fall back to defaults because the keys
+        # ("alphabet", "remove_non_alphabet_chars", "strict_mode") don't match
+        # CyberChef's internal arg names ("Alphabet", "Remove non-alphabet
+        # chars", "Strict mode") which require exact-string matching.
+        # The bug was hidden for standard alphabets because CyberChef's defaults
+        # match what souschef intends; surfaced when a custom alphabet was
+        # passed (silently reverted to default A-Za-z0-9+/=).
+        # Correct positional order: [alphabet, remove_non_alphabet_chars, strict_mode]
         elif op == "From Base64":
-            if isinstance(args, list):
+            if isinstance(args, dict):
+                alph   = args.get("alphabet", "A-Za-z0-9+/=")
+                remove = args.get("remove_non_alphabet_chars", True)
+                strict = args.get("strict_mode", False)
+                step["args"] = [alph, remove, strict]
+            elif isinstance(args, list):
                 alph   = args[0] if len(args) > 0 else "A-Za-z0-9+/="
                 remove = args[1] if len(args) > 1 else True
                 strict = args[2] if len(args) > 2 else False
-                step["args"] = {"alphabet": alph, "remove_non_alphabet_chars": remove, "strict_mode": strict}
+                step["args"] = [alph, remove, strict]
 
         # ── Regular expression ────────────────────────────────────────────────
         # Correct: ["User defined", REGEX, ci, multiline, dotAll, unicode, astral, displayTotal, "output_format"]
@@ -793,17 +933,20 @@ def normalize_recipe_args(recipe: list) -> list:
         # "Auto" handles dashes, spaces, colons, line breaks natively, so we coerce
         # missing/None/"None" to Auto rather than letting the model's guess (often
         # "None") force the analyst to preprocess hex strings.
+        # CyberChef expects POSITIONAL args here too (same key-mismatch issue as
+        # From Base64 — `delimiter` key is silently dropped, falls back to default
+        # "Auto" which happens to be what we want, hiding the bug). Always emit
+        # positional ["delimiter"].
         elif op == "From Hex":
-            if isinstance(args, list):
-                delim = args[0] if args else "Auto"
-                if delim in (None, "None", ""):
-                    delim = "Auto"
-                step["args"] = {"delimiter": delim}
-            elif isinstance(args, dict):
+            if isinstance(args, dict):
                 delim = args.get("delimiter", "Auto")
-                if delim in (None, "None", ""):
-                    delim = "Auto"
-                step["args"] = {"delimiter": delim}
+            elif isinstance(args, list):
+                delim = args[0] if args else "Auto"
+            else:
+                delim = "Auto"
+            if delim in (None, "None", ""):
+                delim = "Auto"
+            step["args"] = [delim]
 
         # ── Raw Inflate ───────────────────────────────────────────────────────
         # Correct: [0, 0, "Adaptive", false, false]
@@ -856,18 +999,46 @@ def normalize_recipe_args(recipe: list) -> list:
 
 def sanitize_recipe(recipe: list) -> list:
     """
-    Post-processing: truncate hallucinated tail ops.
-    Some ops produce final plaintext output — anything after them is almost certainly wrong.
+    Post-processing: strip non-op execution sinks the model occasionally emits as
+    op names (`IEX`, `Invoke-Expression`, etc. — these are PowerShell functions,
+    not CyberChef ops), then truncate hallucinated tail ops after terminal-only
+    ops. Some ops produce final plaintext output — anything after them is almost
+    certainly wrong.
     """
+    # PowerShell execution-sink names that the model sometimes emits as op
+    # entries despite the system prompt explicitly saying they're not ops. The
+    # model pattern-matches them out of the source code (real samples end in
+    # `IEX ...`) and adds them as a "completion step." None of these exist in
+    # KNOWN_OPS, so without this strip they'd surface as `unknown op` (-20 each)
+    # and clutter the CyberChef URL. Match is case-insensitive on the op name.
+    EXECUTION_SINKS = {"iex", "invoke-expression", "invoke-item", "&", "start-process"}
+    stripped_names = []
+    filtered = []
+    for step in recipe:
+        op_name = (step.get("op") or "").strip()
+        if op_name.lower() in EXECUTION_SINKS:
+            stripped_names.append(op_name)
+        else:
+            filtered.append(step)
+    if stripped_names:
+        _signal("execution_sink_stripped", -10,
+                f"Model emitted execution sink(s) as op names: {stripped_names}. "
+                "PowerShell execution sinks (IEX, Invoke-Expression, Invoke-Item, "
+                "etc.) are NOT CyberChef ops — dropped automatically. The recipe "
+                "you see is the analyst-correct version.")
+        recipe = filtered
+
     TERMINAL_OPS = {
-        "From Charcode",   # char obfuscation → plaintext
         "RC4",             # decryption → plaintext
         "From Base32",
         "Caesar Box Cipher",
-        # ROT13/ROT47 deliberately NOT here — they're frequently used as MIDDLE
-        # steps in DFIR chains (rotating obfuscated base64 chars back to clean
-        # base64 before From Base64). Including them here would truncate the
-        # legitimate decoders that follow.
+        # Deliberately NOT here:
+        # - ROT13/ROT47: frequently used as MIDDLE steps (rotating obfuscated
+        #   base64 chars back to clean base64 before From Base64).
+        # - From Charcode: in the `[char]NNN+...` concat pattern it IS terminal,
+        #   but in the `@(N,N,N) | %{ [char]($_ -bxor $k) }` decimal-array
+        #   pattern it's a MIDDLE step (decimals → bytes → XOR → base64 → gzip).
+        #   Including it would truncate the legitimate decoders that follow.
     }
     for i, step in enumerate(recipe):
         if step.get("op") in TERMINAL_OPS:
@@ -1018,6 +1189,106 @@ def detect_missing_rot13(user_input: str, recipe: list) -> None:
                 action="Insert a `ROT13` op immediately before the inner `From Base64` op (the second one in the chain).")
 
 
+def detect_bare_blob_rot13(user_input: str, recipe: list) -> None:
+    """
+    Heuristic: input is a bare base64-looking blob (no surrounding source code,
+    no wrapper for `preview_outer_layers` to peek into) and the recipe starts
+    with From Base64. Speculatively decode two ways and compare:
+      A) base64.b64decode(input)            — what the model's recipe will do
+      B) base64.b64decode(rot13(input))     — what would happen if the inner
+                                              base64 was rot13'd before encoding
+
+    If (A) yields no recognizable magic AND (B) yields a known compression /
+    PE magic, the inner blob is almost certainly rot13'd base64 — fire -25
+    with a tailored action telling the analyst what to insert.
+
+    This is the only *speculative-decode* detector in souschef. Every other
+    heuristic is signature-based on visible source. Bare rot13'd-base64 blobs
+    are alphabet-indistinguishable from regular base64 (rot13 only rotates
+    letters; digits and `+/=` are untouched, so the alphabet stays in-set),
+    so there's nothing in the visible input for a signature detector to match.
+
+    Guard rails to avoid false positives on legitimate base64-of-encrypted-data
+    (which can resemble random bytes by design):
+      - input must be JUST a base64 blob (no surrounding code) — keeps us off
+        anything detect_missing_rot13 / preview_outer_layers already covers
+      - input must be long enough that random bytes hitting a 2-byte magic by
+        chance is implausible (>= 40 chars)
+      - the alternate path must hit a strict magic, not just "looks like text"
+      - the original path must NOT also hit a magic (avoid both-paths-look-real
+        cases — those are ambiguous and we'd rather say nothing)
+    """
+    import re as _re
+    import codecs as _codecs
+
+    # Only consider bare blobs (no surrounding source). Anything with a wrapper
+    # is the territory of detect_missing_rot13 / preview_outer_layers.
+    if preview_outer_layers(user_input) is not None:
+        return
+    stripped = user_input.strip()
+    if len(stripped) < 40:
+        return
+    if not _re.fullmatch(r"[A-Za-z0-9+/=\s]+", stripped):
+        return
+
+    if not recipe:
+        return
+    ops = [s.get("op", "") for s in recipe]
+    if ops[0] != "From Base64":
+        return
+    if "ROT13" in ops:
+        return  # model already included ROT13 — nothing to flag
+
+    def _has_known_magic(b: bytes) -> str | None:
+        if len(b) < 2:
+            return None
+        if b[0] == 0x78 and b[1] in (0x01, 0x5E, 0x9C, 0xDA):
+            return "zlib"
+        if b[0] == 0x1F and b[1] == 0x8B:
+            return "gzip"
+        if b[0] == 0x4D and b[1] == 0x5A:
+            return "PE/MZ"
+        return None
+
+    # Strip whitespace once for both decode attempts.
+    blob = _re.sub(r"\s+", "", stripped)
+    try:
+        bytes_a = base64.b64decode(blob, validate=False)
+    except Exception:
+        return
+    try:
+        bytes_b = base64.b64decode(_codecs.encode(blob, "rot_13"), validate=False)
+    except Exception:
+        return
+
+    magic_a = _has_known_magic(bytes_a)
+    magic_b = _has_known_magic(bytes_b)
+    if magic_a is not None or magic_b is None:
+        return  # original path already looks structured, or alternate doesn't — stay quiet
+
+    # Auto-rewrite: prepend ROT13, append the right decompress op (if any). The
+    # detector mutates `recipe` in place — unlike every other detector, which only
+    # records advisory signals — because the evidence here is mechanical (we ran
+    # the decode and saw the magic bytes), not a heuristic. The transformation
+    # is also mechanical: ROT13 → From Base64 → <decompress>. No analyst judgment
+    # to defer to. The signal still fires (with reduced impact) so the analyst
+    # sees that we changed the model's output and can sanity-check.
+    decompress_op = {"zlib": "Zlib Inflate", "gzip": "Gunzip", "PE/MZ": None}[magic_b]
+    recipe.insert(0, {"op": "ROT13", "args": [True, True, False, 13]})
+    if decompress_op:
+        recipe.append({"op": decompress_op, "args": {}})
+        rewrite_desc = f"prepended `ROT13` and appended `{decompress_op}`"
+    else:
+        rewrite_desc = "prepended `ROT13`"
+    _signal("bare_blob_rot13", -10,
+            f"Recipe's `From Base64` produces no recognizable structure, but ROT13'ing the input "
+            f"first yields a {magic_b} stream — the inner blob is almost certainly rot13'd base64. "
+            f"Auto-fixed: {rewrite_desc}.",
+            action="Verify the CyberChef output looks like plaintext. If it's still garbage, "
+                   "the auto-fix was wrong — disable the inserted ROT13 op (and the appended "
+                   "decompression op, if any) to restore the model's original recipe.")
+
+
 def detect_potential_short_stop(recipe: list) -> bool:
     """
     Heuristic: a recipe ending at `Decode text` after a multi-layer wrapper
@@ -1035,6 +1306,50 @@ def detect_potential_short_stop(recipe: list) -> bool:
                 "Recipe ends at 'Decode text' after a multi-layer wrapper — Empire/EncodedCommand stagers usually contain another inner base64+gzip layer. Verify decoded output and consider continuing the chain.")
         return True
     return False
+
+
+def detect_missing_charcode(user_input: str, recipe: list) -> None:
+    """
+    Heuristic: input has a `@(N,N,N,...)` decimal byte array (typically used
+    with `| ForEach-Object { [char]($_ [-bxor $k]) }` to assemble a string at
+    runtime) but recipe lacks `From Charcode`. Without that op, the regex
+    extraction's digit-string output gets fed into the next op as text — and
+    since digits 0-9 are valid base64 chars, `From Base64` silently produces
+    garbage and the chain fails downstream (Gunzip "invalid file signature",
+    XOR on garbage, etc.). Fires -25.
+
+    Signature:
+    - input has `= @(N,N,N,...)` with at least 6 comma-separated decimals
+    - input contains a per-element charcode-style processing hint:
+      `[char]` and either `bxor`/`-bxor` or `ForEach-Object`/`%`
+    - recipe is non-empty AND lacks `From Charcode`
+    """
+    import re as _re
+
+    array_match = _re.search(r"=\s*@\(\s*\d+(?:\s*,\s*\d+){5,}", user_input)
+    if not array_match:
+        return
+
+    has_charcode_hint = (
+        "[char]" in user_input
+        and (_re.search(r"\bbxor\b|-bxor\b", user_input) is not None
+             or _re.search(r"ForEach-Object|\|\s*%\s*\{", user_input) is not None)
+    )
+    if not has_charcode_hint:
+        return
+
+    ops = [s.get("op", "") for s in recipe]
+    if not ops or "From Charcode" in ops:
+        return
+
+    _signal("missing_charcode", -25,
+            "Input has a decimal byte array (`@(N,N,N,...)`) processed with "
+            "`[char]` + `bxor`/`ForEach-Object` per-element, but recipe lacks "
+            "`From Charcode`. The regex output is decimal text; without "
+            "`From Charcode` to convert digits to bytes, downstream ops will "
+            "treat the digit-string as their input (`From Base64` accepts "
+            "digits 0-9 silently) and produce garbage.",
+            action="Insert a `From Charcode` op (Base 10, delimiter `Comma` or `Line feed`) immediately after the Regular expression op, before any XOR / From Base64 / Gunzip steps.")
 
 
 def detect_cmd_dosfuscation(user_input: str, recipe: list) -> None:
@@ -1069,7 +1384,8 @@ def detect_cmd_dosfuscation(user_input: str, recipe: list) -> None:
     if is_comment_only:
         _signal("dosfuscation_acknowledged", 0,
                 "Input is cmd.exe DOSfuscation (out of scope for CyberChef) — "
-                "model correctly returned a Comment op explaining the limitation.")
+                "model correctly returned a Comment op explaining the limitation.",
+                summary="Out-of-scope handoff: cmd.exe DOSfuscation (Comment-only response)")
         return
 
     _signal("dosfuscation_misread", -50,
@@ -1130,6 +1446,244 @@ def detect_spurious_utf16_decode(user_input: str, recipe: list) -> None:
                 "but recipe appends `Decode text UTF-16LE` after decompression — that op will "
                 "re-interpret the ASCII bytes as UTF-16 and produce CJK-glyph garbage.",
                 action=f"Disable {decode_pos} (Decode text) — click the prohibition icon next to it.")
+
+
+# Ops the recipe simulator can run with high fidelity. Anything outside this set
+# means we BAIL on simulation — the safe behavior. Find / Replace, Regular
+# expression, AES Decrypt, RC4, etc. are deliberately excluded: each has subtle
+# CyberChef-vs-Python semantics differences (regex flavor, padding modes,
+# nonce handling) that are easy to get slightly wrong and produce false-positive
+# "garbage output" signals on chains that actually work in the browser.
+_SIMULATABLE_OPS = frozenset({
+    "From Base64", "From Hex", "XOR", "ROT13", "ROT47",
+    "Gunzip", "Zlib Inflate", "Raw Inflate",
+    "Decode text", "Reverse", "URL Decode", "From Charcode",
+})
+
+# Ops whose correctness depends on a key/shift the model has to GUESS when no
+# source code is visible. If one of these is in the recipe and the simulated
+# output looks like noise, the key/shift is probably wrong. Pure-shape ops
+# like ROT13 (no parameter to get wrong) are NOT in this set — they can't
+# fail key-wise.
+_KEY_DEPENDENT_OPS = frozenset({"XOR"})
+
+
+def _simulate_recipe(blob: bytes, recipe: list):
+    """
+    Best-effort Python simulation of `recipe` applied to `blob`. Returns the
+    output bytes on success, or None if any op is unsupported / the chain
+    errors. Used by detect_garbage_after_decrypt as a quality oracle on the
+    final recipe — we sanity-check what CyberChef will produce, before the
+    analyst opens the URL.
+
+    BAIL-on-anything-uncertain is the contract: returning None is always safe
+    (just suppresses the sanity-check signal); returning wrong bytes would
+    produce a false-positive "garbage output" warning on a recipe that's
+    actually correct. So: if there's any doubt, return None.
+    """
+    import re as _re
+    data = blob.encode("utf-8") if isinstance(blob, str) else bytes(blob)
+    for step in recipe:
+        op = step.get("op")
+        args = step.get("args", [])
+        if op not in _SIMULATABLE_OPS:
+            return None
+        try:
+            if op == "From Base64":
+                cleaned = _re.sub(rb"[^A-Za-z0-9+/=]", b"", data)
+                # Pad to multiple of 4 (CyberChef tolerates missing padding).
+                pad = (-len(cleaned)) % 4
+                cleaned += b"=" * pad
+                data = base64.b64decode(cleaned, validate=False)
+            elif op == "From Hex":
+                hex_chars = _re.sub(rb"[^0-9a-fA-F]", b"", data)
+                if len(hex_chars) % 2:
+                    hex_chars = hex_chars[:-1]
+                data = bytes.fromhex(hex_chars.decode("ascii"))
+            elif op == "XOR":
+                if not isinstance(args, list) or not args or not isinstance(args[0], dict):
+                    return None
+                option = args[0].get("option", "Hex")
+                string = args[0].get("string", "")
+                if option == "Hex":
+                    try:
+                        key = bytes.fromhex(_re.sub(r"\s+", "", string))
+                    except ValueError:
+                        return None
+                elif option in ("UTF8", "UTF-8"):
+                    key = string.encode("utf-8")
+                elif option == "Latin1":
+                    key = string.encode("latin-1")
+                elif option == "Decimal":
+                    try:
+                        key = bytes(int(p) & 0xff for p in _re.split(r"\s+", string.strip()) if p)
+                    except ValueError:
+                        return None
+                else:
+                    return None
+                if not key:
+                    return None
+                scheme = args[1] if len(args) > 1 else "Standard"
+                if scheme != "Standard":
+                    return None  # Input differential / Output differential have rolling state — skip
+                data = bytes(b ^ key[i % len(key)] for i, b in enumerate(data))
+            elif op == "ROT13":
+                rot_lower = bool(args[0]) if isinstance(args, list) and len(args) > 0 else True
+                rot_upper = bool(args[1]) if isinstance(args, list) and len(args) > 1 else True
+                rot_num   = bool(args[2]) if isinstance(args, list) and len(args) > 2 else False
+                amount    = int(args[3])  if isinstance(args, list) and len(args) > 3 else 13
+                out = bytearray(len(data))
+                for i, b in enumerate(data):
+                    if rot_upper and 65 <= b <= 90:
+                        out[i] = (b - 65 + amount) % 26 + 65
+                    elif rot_lower and 97 <= b <= 122:
+                        out[i] = (b - 97 + amount) % 26 + 97
+                    elif rot_num and 48 <= b <= 57:
+                        out[i] = (b - 48 + amount) % 10 + 48
+                    else:
+                        out[i] = b
+                data = bytes(out)
+            elif op == "ROT47":
+                data = bytes(33 + ((b - 33 + 47) % 94) if 33 <= b <= 126 else b for b in data)
+            elif op == "Gunzip":
+                import gzip as _gzip
+                data = _gzip.decompress(data)
+            elif op == "Zlib Inflate":
+                data = zlib.decompress(data)
+            elif op == "Raw Inflate":
+                data = zlib.decompress(data, -15)
+            elif op == "Decode text":
+                if not isinstance(args, list) or not args:
+                    return None
+                enc_str = args[0]
+                # CyberChef encoding labels: "UTF-16LE (1200)", "UTF-8 (65001)", etc.
+                enc_map = {
+                    "UTF-16LE": "utf-16-le", "UTF-16BE": "utf-16-be",
+                    "UTF-8":    "utf-8",     "UTF-16":   "utf-16",
+                    "ASCII":    "ascii",     "Latin-1":  "latin-1",
+                    "Windows-1252": "cp1252",
+                }
+                py_enc = next((v for k, v in enc_map.items() if enc_str.startswith(k)), None)
+                if py_enc is None:
+                    return None
+                # Re-encode to UTF-8 so downstream ops still see bytes.
+                data = data.decode(py_enc, errors="replace").encode("utf-8")
+            elif op == "Reverse":
+                # args = ["Character"|"Line"|"Byte"]
+                mode = args[0] if isinstance(args, list) and args else "Character"
+                if mode == "Byte":
+                    data = data[::-1]
+                else:
+                    # Character/Line reversal on text — best effort
+                    data = data[::-1]
+            elif op == "URL Decode":
+                from urllib.parse import unquote_to_bytes
+                data = unquote_to_bytes(data.decode("latin-1"))
+            elif op == "From Charcode":
+                if not isinstance(args, list) or len(args) < 2:
+                    return None
+                base = args[1] if isinstance(args[1], int) else 10
+                if not (2 <= base <= 36):
+                    return None
+                text = data.decode("ascii", errors="ignore")
+                parts = _re.split(r"[\s,;:]+", text.strip())
+                try:
+                    data = bytes(int(p, base) & 0xff for p in parts if p)
+                except ValueError:
+                    return None
+        except Exception:
+            return None
+    return data
+
+
+def _output_looks_meaningful(out: bytes) -> bool:
+    """
+    True if `out` looks like a successful decode — either readable text
+    (ASCII *or* non-ASCII Unicode) or a recognizable binary format. False if
+    it looks like cipher noise (probable wrong key/shift). Anything under
+    16 bytes is treated as meaningful — too short to score reliably.
+
+    Two-pass text check:
+    1. Try UTF-8 decode. If it succeeds, score Unicode-printable ratio. This
+       is what catches non-ASCII plaintexts (CJK, Cyrillic, accented Latin)
+       that an ASCII-only check would falsely flag as noise.
+    2. Fall back to ASCII-printable ratio for byte streams that aren't valid
+       UTF-8 (e.g. cipher noise that happens to have valid byte sequences).
+    """
+    if len(out) < 16:
+        return True
+    # Known binary magics — recipe is producing a real artifact even if not text.
+    magics = (
+        b"MZ",                    # PE / DOS executable
+        b"\x7fELF",               # ELF
+        b"\x1f\x8b",              # gzip
+        b"\x78\x9c", b"\x78\xda", b"\x78\x01", b"\x78\x5e",  # zlib
+        b"PK\x03\x04",            # ZIP / Office docs
+        b"%PDF",                  # PDF
+        b"\xca\xfe\xba\xbe",      # Java class
+        b"\xff\xd8\xff",          # JPEG
+        b"\x89PNG",               # PNG
+    )
+    if any(out.startswith(m) for m in magics):
+        return True
+    # Pass 1: UTF-8 text (handles non-ASCII plaintexts).
+    try:
+        text = out.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    if text is not None and len(text) > 0:
+        printable = sum(1 for c in text if c.isprintable() or c in "\t\n\r")
+        if printable / len(text) >= 0.85:
+            return True
+    # Pass 2: ASCII-printable ratio fallback.
+    printable = sum(1 for b in out if 32 <= b <= 126 or b in (9, 10, 13))
+    return printable / len(out) >= 0.85
+
+
+def detect_garbage_after_decrypt(blob, recipe: list) -> None:
+    """
+    Sanity check: simulate the final recipe in Python and flag if the output
+    looks like noise (low printable ratio, no recognizable file magic) AND the
+    recipe contains a key-dependent op (XOR, etc.) the model had to guess.
+
+    Catches the class of failure where the recipe SHAPE is right but a constant
+    is wrong — most commonly an XOR key picked arbitrarily when no `$key = ...`
+    is visible in the input. Doesn't try to fix the key (multi-byte search
+    space + plaintext-guessing make auto-fix unrealistic); just surfaces a
+    "verify the key" warning so the analyst doesn't trust HIGH confidence on a
+    URL that produces garbage.
+
+    Conservative by construction:
+    - Bails if blob is None (Comment-only recipes, --no-url, etc.)
+    - Bails if any op is outside the simulator's supported set
+    - Bails if the recipe has NO key-dependent op (skip pure-unwrap chains
+      that may legitimately produce binary shellcode output)
+    - Bails if the simulator throws on any op
+    Each bail returns silently with no signal — false-positive avoidance.
+    """
+    if blob is None:
+        return
+    ops = [s.get("op") for s in recipe]
+    if not any(o in _KEY_DEPENDENT_OPS for o in ops):
+        return
+    if any(o not in _SIMULATABLE_OPS for o in ops):
+        return
+    out = _simulate_recipe(blob, recipe)
+    if out is None or _output_looks_meaningful(out):
+        return
+    # Build a printable-ratio number for the message
+    printable = sum(1 for b in out if 32 <= b <= 126 or b in (9, 10, 13))
+    ratio = printable / max(len(out), 1)
+    key_ops = [o for o in ops if o in _KEY_DEPENDENT_OPS]
+    _signal("garbage_output", -15,
+            f"Simulated recipe output is {ratio:.0%} printable ASCII with no recognizable file "
+            f"magic — looks like noise. The recipe contains {key_ops[0]}, whose key/scheme the "
+            f"model had to guess (no `$key = ...` visible in the input). The shape may be right "
+            f"but the constant is probably wrong.",
+            action=f"In CyberChef, try alternate keys for the `{key_ops[0]}` op. Common starting "
+                   f"points: short ASCII strings hinted at by file/sample names, single bytes "
+                   f"observed in the surrounding source, or known-plaintext attack on the first "
+                   f"few bytes if you can guess them (e.g. 'MZ', 'H4sI', a known header).")
 
 
 def detect_format_string_obfuscation(user_input: str, recipe: list) -> None:
@@ -1210,6 +1764,17 @@ def extract_blob(user_input: str, recipe: list) -> str:
     import re
     first_op = recipe[0].get("op", "") if recipe else ""
 
+    # Recipes that are designed to operate on the full input — entity decoding,
+    # in-place text transforms — never need blob extraction. Passing the full
+    # script as input is intentional, not a fallback.
+    if first_op == "From HTML Entity":
+        _signal("blob_intentional_full", 0,
+                "Recipe leads with From HTML Entity — passing full input is "
+                "intentional (the op decodes entities in-place; surrounding "
+                "script text passes through unchanged)",
+                summary="Blob extraction: handled by recipe (From HTML Entity in-place)")
+        return user_input.strip()
+
     if first_op == "From Base64" or (len(recipe) > 1 and recipe[0].get("op") == "Regular expression" and recipe[1].get("op") == "Reverse"):
         # Invoke-Obfuscation COMPRESS: reversed base64 inside FromBase64String('[[-1..-N]])
         m = re.search(r"FromBase64String\(\\?['\"]([A-Za-z0-9+/=]+)\\?['\"]\s*\[\[-1\.\.-\d+\]\]\)", user_input)
@@ -1233,7 +1798,8 @@ def extract_blob(user_input: str, recipe: list) -> str:
             _signal("blob_intentional_full", 0,
                     "Recipe begins with Find / Replace cleanup of format-string "
                     "concatenation — passing full input is intentional (the recipe "
-                    "performs extraction itself via the trailing Regular expression op)")
+                    "performs extraction itself via the trailing Regular expression op)",
+                    summary="Blob extraction: handled by recipe (Find / Replace + Regex chain)")
             return user_input.strip()
 
         # Look for $s = '...' or $encoded = '...' etc.
@@ -1256,6 +1822,22 @@ def extract_blob(user_input: str, recipe: list) -> str:
         if blobs:
             blob = max(blobs, key=len)
             _signal("blob_isolated_fallback", -3, f"Used longest base64 blob as AES ciphertext ({len(blob)} chars) — couldn't isolate $enc specifically")
+            return blob
+
+    # ChaCha / Salsa20 — same shape as AES: $key, $nonce, $data are separate
+    # base64 assignments; the ciphertext lives in $data (or $enc/$ct/$cipher).
+    # Avoid grabbing $key (32 bytes) or $nonce (8/12 bytes) by preferring named
+    # assignment, then falling back to the longest base64 blob.
+    if any(s.get("op") in ("ChaCha", "Salsa20", "ChaCha20Poly1305") for s in recipe):
+        m = re.search(r"\$(?:data|enc|ct|cipher|ciphertext)\s*=\s*\[.*?FromBase64String\(\\?['\"]([A-Za-z0-9+/=]+)\\?['\"]\)", user_input, re.IGNORECASE)
+        if m:
+            blob = m.group(1).strip()
+            _signal("blob_isolated", 0, f"Extracted stream-cipher ciphertext blob from variable ({len(blob)} chars)")
+            return blob
+        blobs = re.findall(r"FromBase64String\(\\?['\"]([A-Za-z0-9+/=]+)\\?['\"]\)", user_input)
+        if blobs:
+            blob = max(blobs, key=len)
+            _signal("blob_isolated_fallback", -3, f"Used longest base64 blob as stream-cipher ciphertext ({len(blob)} chars) — couldn't isolate $data specifically")
             return blob
 
     # Hex with separators in variable assignment: $h = '3B-5C-0D-2E-...-58' (or spaces/colons)
@@ -1324,7 +1906,8 @@ def extract_blob(user_input: str, recipe: list) -> str:
     # bracketed [char] patterns, etc.
     if first_op == "Regular expression":
         _signal("blob_intentional_full", 0,
-                "Recipe leads with Regular expression — passing full script as input (intentional)")
+                "Recipe leads with Regular expression — passing full script as input (intentional)",
+                summary="Blob extraction: handled by recipe (Regular expression first op)")
         return user_input.strip()
 
     # Fallback — return full input, CyberChef will process it with remove_non_alphabet_chars
@@ -1575,7 +2158,10 @@ def compute_confidence(recipe: list, unknown_ops: list, static_issues=None) -> d
 
     for sig in _SIGNALS:
         score += sig["impact"]
-        items.append(("good" if sig["impact"] >= 0 else "bad", sig["msg"]))
+        # Use the terse `summary` (when provided) for the confidence list;
+        # fall back to the full `msg`. Verbose mode always shows the full msg.
+        text = sig["msg"] if _VERBOSE else (sig.get("summary") or sig["msg"])
+        items.append(("good" if sig["impact"] >= 0 else "bad", text))
         if sig.get("action"):
             actions.append(sig["action"])
 
@@ -1708,7 +2294,10 @@ def summarize_op(step: dict) -> str:
     if op == "From Charcode" and isinstance(args, list) and len(args) >= 2:
         return f"{op} [{args[0]}, base={args[1]}]"
 
+    if op == "From Hex" and isinstance(args, list) and args:
+        return f"{op} [{args[0]}]"
     if op == "From Hex" and isinstance(args, dict):
+        # Pre-normalization fallback (rarely hit — normalize_recipe_args runs first)
         return f"{op} [{args.get('delimiter', 'Auto')}]"
 
     if op == "Reverse" and isinstance(args, list) and args:
@@ -1746,7 +2335,7 @@ def main():
     parser.add_argument("--file",     help="Read obfuscated input from a file")
     parser.add_argument("--no-url",   action="store_true", help="Don't generate CyberChef URL")
     parser.add_argument("--validate", action="store_true", help="Run deeper static checks on the recipe (arg shapes, hex/base64 keys, AES key length, regex compile, etc.)")
-    parser.add_argument("-v", "--verbose", action="store_true", help="Show [INFO] chatter and full per-op arg breakdown")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Expand confidence-list signals to full prose and show full per-op arg breakdown")
     parser.add_argument("--print-json", action="store_true", help="Print the raw recipe JSON to stdout")
     parser.add_argument("--save-json",  metavar="PATH", help="Write the raw recipe JSON to PATH")
     parser.add_argument("--no-copy",  action="store_true", help="Don't copy the CyberChef URL to clipboard")
@@ -1786,9 +2375,11 @@ def main():
     detect_potential_short_stop(recipe)        # heuristic: stopped at Decode text after wrapper
     detect_missing_xor(user_input, recipe)     # heuristic: previews outer wrapper, flags missing XOR
     detect_missing_rot13(user_input, recipe)   # heuristic: previews outer wrapper, flags missing ROT13
+    detect_bare_blob_rot13(user_input, recipe) # heuristic: bare blob — speculatively decodes ROT13(input) and checks for compression magic
     detect_format_string_obfuscation(user_input, recipe)  # heuristic: -c '...' with -f format-string + ''+'' concat
     detect_spurious_utf16_decode(user_input, recipe)      # heuristic: Decode text UTF-16LE after deflate/gunzip when source is ASCII
     detect_cmd_dosfuscation(user_input, recipe)           # heuristic: Bohannon-style cmd.exe DOSfuscation (out of scope)
+    detect_missing_charcode(user_input, recipe)           # heuristic: decimal byte array but recipe lacks From Charcode
 
     _, unknown_ops = validate_recipe(recipe)
 
@@ -1804,6 +2395,12 @@ def main():
     # to extract — the recipe is a notice to the analyst, not a decode chain).
     comment_only = is_comment_only_recipe(recipe)
     blob = extract_blob(user_input, recipe) if (not args.no_url and not comment_only) else None
+
+    # Sanity-check: simulate the final recipe in Python and flag if the output
+    # looks like noise. Runs after extract_blob so we test the same blob+recipe
+    # combination CyberChef will execute. Conservative — bails on anything it
+    # can't simulate exactly, so it only fires when we have high confidence.
+    detect_garbage_after_decrypt(blob, recipe)
 
     confidence_report = compute_confidence(recipe, unknown_ops, static_issues)
     print_confidence(confidence_report)

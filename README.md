@@ -23,7 +23,8 @@ options:
   --no-url          Don't generate CyberChef URL
   --validate        Run deeper static checks on the recipe (arg shapes,
                     hex/base64 keys, AES key length, regex compile, etc.)
-  -v, --verbose     Show [INFO] chatter and full per-op arg breakdown
+  -v, --verbose     Expand confidence-list signals to full prose and show
+                    full per-op arg breakdown
   --print-json      Print the raw recipe JSON to stdout
   --save-json PATH  Write the raw recipe JSON to PATH
   --no-copy         Don't copy the CyberChef URL to clipboard
@@ -149,11 +150,18 @@ Obfuscation techniques verified end-to-end against real or representative DFIR s
 - **Base64 + gzip/deflate droppers** — `GzipStream` (→ Gunzip) or `DeflateStream` (→ Raw Inflate) + `Decompress`, both `New-Object` and inline `IEX(...)` patterns. Handles the `cmd /c "powershell ... \"BLOB\""` framing (escaped inner quotes) you typically see in process telemetry / Sysmon logs.
 - **AES-CBC encrypted payloads** — `AesCryptoServiceProvider` / `AesManaged`, with key/IV extracted from `[Convert]::FromBase64String` assignments and converted to hex
 - **RC4 encrypted payloads** — passphrase-keyed, base64-wrapped
+- **ChaCha20 / Salsa20 stream-cipher payloads** — `[ChaCha20Helper]::Decrypt`, BouncyCastle `ChaChaEngine` / `Salsa20Engine`, or any `Decrypt($data, $key, $nonce)`-shaped call. Recipe uses CyberChef's `ChaCha` (or `Salsa20`) op with key/nonce as Base64 toggleStrings — no manual hex conversion needed. ChaCha20-Poly1305 AEAD uses the dedicated `ChaCha20Poly1305` op.
+- **RSA-encrypted payloads** — `RSACryptoServiceProvider.Decrypt`, BouncyCastle `RsaEngine`, etc. Recipe uses `RSA Decrypt` op with the PEM private key from the source. Less common than symmetric crypto; usually seen in nation-state samples that wrap a stage-2 symmetric key in RSA.
+- **Generic per-character substitution** — non-base64 char→char mapping tables handled via the `Substitute` op (custom-alphabet base64 is handled separately by `From Base64`'s `alphabet` arg, see above).
 - **`[char]NNN` decimal charcode concatenation** — extract decimals via regex, then `From Charcode`
+- **Decimal byte array + XOR loop + base64 + gzip** — `$a = @(N,N,N) | %{ [char]($_ -bxor $k) }` pattern; recipe is `Regex → From Charcode → XOR → From Base64 → Gunzip` (distinct from the `[char]NNN+...` concat above)
 - **Hex shellcode + XOR** — including multi-byte / rolling XOR keys (`[byte[]](0xAA,0xBB,0xCC)`) and dash/space/colon-separated hex (`From Hex` with `delimiter: Auto`)
 - **`.Replace().Replace()...` substitution obfuscation** — char-substituted base64 reversed by chaining `Find / Replace` ops in declaration order
+- **Custom-alphabet base64** — paired `$std`/`$norm` per-character translation tables; handled via `From Base64`'s `alphabet` arg (one op, no manual Find / Replace unroll needed)
+- **HTML entity encoding** — `&#NNN;`, `&#xNNN;`, named entities (`&amp;`, etc.) decoded via `From HTML Entity` in a single op
 - **PowerShell string concatenation** — both plaintext (`'Do' + 'wn' + 'lo' + 'ad'`) and base64-character (handled differently — see system prompt)
 - **HTTP-captured URL-encoded base64** — `%3D`/`%2F`/`%2B` percent-encoded chars, often combined with UTF-16LE + ROT13 + gzip + XOR
+- **Bare ROT13'd-base64 blobs (with or without inner compression)** — pre-extracted blobs where the inner base64 was rot13'd before encoding (alphabet-indistinguishable from regular base64). The bare-blob form has no surrounding source for the model to read, so souschef Python-decodes both `b64(input)` and `b64(rot13(input))` and auto-rewrites the recipe (prepending `ROT13`, appending `Zlib Inflate` / `Gunzip` as appropriate) when the rot13'd path produces known compression / PE magic bytes. The wrapped form (with visible `+13)%26` arithmetic in surrounding PowerShell) is handled by the standard advisory `detect_missing_rot13` path
 
 Patterns explicitly out of scope (won't be auto-decoded — analyst's next phase):
 - Raw shellcode disassembly and C2 indicator extraction (use a disassembler / sandbox)

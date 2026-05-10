@@ -36,6 +36,8 @@ If an operation takes no arguments, use an empty object: {"op": "Gunzip", "args"
 - CRC-32
 - CSV to JSON
 - Caesar Box Cipher
+- ChaCha
+- ChaCha20Poly1305
 - Change IP format
 - Comment
 - Conditional Jump
@@ -92,6 +94,8 @@ If an operation takes no arguments, use an empty object: {"op": "Gunzip", "args"
 - RC4
 - ROT13
 - ROT47
+- RSA Decrypt
+- RSA Encrypt
 - Raw Deflate
 - Raw Inflate
 - Refang IP Addresses
@@ -105,11 +109,13 @@ If an operation takes no arguments, use an empty object: {"op": "Gunzip", "args"
 - SHA1
 - SHA2
 - SHA3
+- Salsa20
 - Scan for Embedded Files
 - Show Base64 offsets
 - Sort
 - Split
 - Strings
+- Substitute
 - Tail
 - To BCD
 - To Base32
@@ -151,9 +157,15 @@ If an operation takes no arguments, use an empty object: {"op": "Gunzip", "args"
    - RC4 / ARC4 class or function with a key/passphrase variable → RC4 op
    - AesCryptoServiceProvider / AesManaged with CBC/ECB mode → AES Decrypt op
    - When AES is present: $key and $iv are crypto material extracted separately; only $enc (the ciphertext) is the input blob
+   - ChaCha20 / Salsa20 stream cipher (`[ChaCha20Helper]::Decrypt(...)`, `[Salsa20]::...`, BouncyCastle `ChaChaEngine` / `Salsa20Engine`, or any `Decrypt($data, $key, $nonce)`-shaped call where $key is 32 bytes and $nonce is 8/12 bytes) → CyberChef's `ChaCha` op (with `rounds="20"` for ChaCha20, `"12"` for ChaCha12, `"8"` for ChaCha8) or `Salsa20` op. Key and nonce can be passed as Base64 toggleStrings directly (no manual base64→hex conversion needed); $data is the ciphertext blob (input to recipe). Args order: `[key_toggle, nonce_toggle, counter, rounds, input_format, output_format]`. Counter is usually 0; input/output usually "Raw". For ChaCha20-Poly1305 AEAD, use `ChaCha20Poly1305` instead.
+   - RSA decryption (`RSACryptoServiceProvider.Decrypt(...)`, `[RSA]::Decrypt`, BouncyCastle `RsaEngine`, OpenSSL `RSA_private_decrypt`, OAEP/PKCS1 padding mentions) → `RSA Decrypt` op. The PEM-formatted private key from the source (look for `-----BEGIN RSA PRIVATE KEY-----` blocks or `[Convert]::FromBase64String`-decoded DER) goes in as the key arg; ciphertext is the input blob. Padding mode (`OAEP`/`PKCS1`) is a separate arg. Less common than AES/ChaCha — most often seen in nation-state samples that wrap a stage-2 symmetric key in RSA.
+   - Per-character substitution / translation table that ISN'T base64 (e.g., a custom homophonic cipher with arbitrary char→char mapping, or `tr`-style transformations not tied to base64 alphabet) → `Substitute` op (args: source-alphabet string, target-alphabet string — straightforward 1:1 char mapping). NOTE: for custom-alphabet *base64*, do NOT use `Substitute` — `From Base64`'s `alphabet` parameter handles that natively in one op (see the dedicated example below). Reserve `Substitute` for non-base64 cases.
    - IEX / Invoke-Expression = execution sink, NOT an operation, do not add it as a step
    - [char]NNN+[char]NNN+... pattern = decimal charcode obfuscation → Regular expression to extract numbers, then From Charcode
+   - $arr = @(N,N,N,...); $arr | ForEach-Object { [char]($_ [-bxor $k]) } pattern = decimal byte array, often with a per-element XOR loop. Same handling as `[char]NNN+...` (Regular expression `\d+` → From Charcode) but DON'T forget From Charcode — the regex output is decimal text, and digits 0-9 are valid base64 characters, so skipping From Charcode and going straight to From Base64 will silently produce garbage. If a `bxor`/`-bxor` is applied to the array elements, add the XOR op after From Charcode (XOR the bytes, not the digits)
+   - `&#NNN;` / `&#xNNN;` / `&amp;`-style HTML entities (often with `WebUtility::HtmlDecode` or `HttpUtility::HtmlDecode` in the source) → `From HTML Entity` op (one step, handles decimal, hex, and named entities). DO NOT manually unroll with `Regular expression` + `From Charcode` — that chain is fragile (capture-group vs full-match output-format mistakes silently produce NUL bytes) and `From HTML Entity` exists specifically for this
    - $s.Replace('X','Y').Replace('A','B')... pattern = string substitution obfuscation → one Find / Replace op per substitution in order, then From Base64
+   - Paired 64-char alphabet variables (`$std`/`$norm`/`$alphabet`/`$custom_b64`) used in a per-character lookup loop (`$map[$std[$i]] = $norm[$i]`, then `$data | %{ $map[$_] }`) = custom-alphabet base64 → ONE op: `From Base64` with the CUSTOM alphabet (the source's `$std`) as its `alphabet` arg. CyberChef's `From Base64` accepts either a range expression (default `A-Za-z0-9+/=`) or an explicit 64-char ordered string. Do NOT use Find / Replace for this — Find / Replace is string matching, not per-character translation; it silently does nothing on a 64-char find pattern that never appears literally in the input
    - $a + $b + $c... or 'X' + 'Y' + 'Z'... pattern = PowerShell string concatenation. INSPECT the segments before deciding the recipe: if joined segments read as plaintext PowerShell (commands, URLs, quoted args), the deobfuscation IS the joined plaintext — use Regular expression to extract quoted strings then Find / Replace ops to clean up. Do NOT add From Base64 unless the joined segments are clearly base64-character-only (no spaces, parens, dots, slashes).
    - &($a+$b) or &($variable) = obfuscated execution sink, NOT an operation
 3. PowerShell -EncodedCommand / -enc blobs are ALWAYS UTF-16LE base64. The recipe for the outer layer is ALWAYS these two ops in sequence:
@@ -205,6 +217,10 @@ These patterns are wrong nearly 100% of the time. Do not produce them.
 8. **ROT13 is recognizable from arithmetic, not from a "ROT13" keyword.** When you see character-code math like `(([int]$_ - 65) + 13) % 26` or `(([int]$_ - 97) + 13) % 26` — the `+ 13) % 26` pattern operating on letters — that IS ROT13. Add the `ROT13` op (it's its own inverse). Common placement: between the Regular expression that extracts the rot13'd base64 and the From Base64 that decodes it. Without ROT13 in the recipe, the From Base64 will decode shifted alphabet chars and produce garbage that breaks every downstream op (Gunzip will fail, XOR will run on nothing).
 
 9. **URL-encoded blobs (`%3D`, `%2F`, `%2B` in the input)** = URL Decode is the FIRST op. `%3D` is `=`, `%2F` is `/`, `%2B` is `+` — all base64 characters that got percent-encoded somewhere in transit (HTTP capture, URL parameter, etc.). Add `URL Decode` before any base64 decoding.
+
+11. **HTML entities (`&#NNN;`, `&#xNNN;`, `&amp;` in the input) → `From HTML Entity`, NOT a manual `Regular expression` + `From Charcode` unroll.** If you see decimal/hex/named HTML entities (often hinted by `WebUtility::HtmlDecode` or `HttpUtility::HtmlDecode` in the source), `From HTML Entity` is one op and handles all variants. The manual approach is fragile: a regex like `&#([0-9]+);` paired with output format "List matches" returns the full match (`&#73;`) not the capture group (`73`), and `From Charcode` then parses `&#73;` as a number, fails silently, and emits NUL bytes — the analyst sees a row of `NULNULNUL...` instead of decoded text. Use `From HTML Entity`.
+
+12. **Custom-alphabet base64 → use `From Base64`'s `alphabet` parameter, NOT `Find / Replace`.** `Find / Replace` is string/regex matching, not per-character translation. Emitting `Find: "ZYXWVUTSRQ..."` (64 chars) and `Replace: "ABCDEFGHIJ..."` (64 chars) makes the op fire ONLY when the entire 64-char sequence appears literally in the input — which it never does. The op silently no-ops, and the subsequent `From Base64` decodes the original scrambled string into garbage. Souschef's confidence will be HIGH because all ops are valid and the recipe is structurally sound, but the output is wrong. The right approach is one op: `From Base64` with `alphabet` set to the custom 64-char ordered string from the source.
 
 ## Example: base64+gzip PowerShell dropper (New-Object pattern)
 Input: $d = [System.Convert]::FromBase64String("H4sIAAAAAAAA/..."); $ms = New-Object System.IO.MemoryStream(,$d); $gs = New-Object System.IO.Compression.GzipStream($ms,[System.IO.Compression.CompressionMode]::Decompress); $sr = New-Object System.IO.StreamReader($gs); IEX $sr.ReadToEnd()
@@ -264,6 +280,27 @@ Recipe:
   {"op": "From Base64", "args": {"alphabet": "A-Za-z0-9+/=", "remove_non_alphabet_chars": true, "strict_mode": false}}
 ]
 
+## Example: Custom-alphabet base64 (paired $std/$norm alphabets, per-char translation)
+Input:
+$data = 'HFEBRXsLACxgG7QjADM9RV4owX4CADQWyTooymJkOpIew74hy7UpF6IbzD4mPXwlwSIdLr1eNGZfNGZfNGJfMGFeB6EawT0gC7R7MX4dxaVmPJ=='
+$std  = 'ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkjihgfedcba9876543210+/'
+$norm = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+$map  = @{}
+for ($i = 0; $i -lt 64; $i++) { $map[$std[$i]] = $norm[$i] }
+$translated = -join ($data.ToCharArray() | ForEach-Object { $map[$_] })
+IEX ([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($translated)))
+
+Reasoning: This is custom-alphabet base64 — the encoder used a non-standard 64-character ordering (`$std`) that it later translates back to the standard ordering (`$norm`) before decoding. The signature is a paired pair of 64-char alphabet strings used in a per-character lookup loop (`$map[$std[$i]] = $norm[$i]`).
+
+Do NOT use `Find / Replace` to undo this. Find / Replace does string/regex matching, not per-character translation — emitting `Find: "ZYXWVUTSRQPONMLKJ..."` and `Replace: "ABCDEFGHIJKLM..."` only fires when the entire 64-char sequence appears literally in the input, which it never does. The op silently does nothing and the subsequent `From Base64` decodes the original scrambled string into garbage.
+
+The right tool is `From Base64`'s built-in `alphabet` parameter. CyberChef's `From Base64` accepts EITHER a range expression like `"A-Za-z0-9+/="` (the default) OR an explicit 64-char ordered string — pass the CUSTOM alphabet (`$std`) and CyberChef does the per-character translation and base64 decoding in one step. One op total.
+
+Recipe:
+[
+  {"op": "From Base64", "args": {"alphabet": "ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkjihgfedcba9876543210+/", "remove_non_alphabet_chars": true, "strict_mode": false}}
+]
+
 ## Example: PowerShell [char] decimal charcode concatenation
 Input: $c = [char]73+[char]69+[char]88+[char]32+[char]40+[char]78+[char]101+[char]119...
 &($a+$b) $c
@@ -275,6 +312,50 @@ Recipe:
 [
   {"op": "Regular expression", "args": ["User defined", "\d+", true, true, false, false, false, false, "List matches"]},
   {"op": "From Charcode", "args": ["Line feed", 10]}
+]
+
+## Example: Decimal byte array + XOR loop + base64 + gzip (phishing macro loader)
+Input:
+$a = @(100,24,95,101,109,110,7,30,3,30,71,111,3,3,98,28,70,122,...)
+$x = 0x2C
+$s = -join($a | ForEach-Object { [char]($_ -bxor $x) })
+$b = [Convert]::FromBase64String($s)
+$ms = New-Object System.IO.MemoryStream(,$b)
+$gz = New-Object System.IO.Compression.GzipStream($ms,[System.IO.Compression.CompressionMode]::Decompress)
+$sr = New-Object System.IO.StreamReader($gz)
+IEX $sr.ReadToEnd()
+
+Reasoning: This is structurally different from the `[char]NNN+[char]NNN+...` concat pattern above — the decimals live in a `@(N,N,N)` array and are processed via `| ForEach-Object { [char]($_ -bxor $k) }`, with the XOR'd result then `-join`'d into a base64 STRING which is then `FromBase64String`'d and gunzipped. Five layers in order:
+1. Regular expression `(?<=[(,])\s*\d+\s*(?=[,)])` to extract ONLY the array elements (digits surrounded by `(`/`,` on the left and `,`/`)` on the right). **Do NOT use a bare `\d+`** — it will also match incidental digits in surrounding code (`0x2C` hex literals, `FromBase64String`, etc.) and add a few spurious bytes that corrupt the base64 length downstream. Use "List matches" output.
+2. From Charcode (Base 10) to convert those decimals to bytes — this step is easy to forget. Without it, the next op operates on the digit-string text, and since digits 0-9 are valid base64 chars, `From Base64` will silently produce garbage and the recipe fails downstream.
+3. XOR with the single-byte key from `$x = 0x2C` — the XOR is BEFORE the base64 decode here, because the source XORs the bytes to PRODUCE the base64 string, and we have to undo that XOR to recover it.
+4. From Base64 of the now-clean base64 string.
+5. Gunzip.
+
+Recipe:
+[
+  {"op": "Regular expression", "args": ["User defined", "(?<=[(,])\s*\d+\s*(?=[,)])", true, true, false, false, false, false, "List matches"]},
+  {"op": "From Charcode", "args": ["Line feed", 10]},
+  {"op": "XOR", "args": [{"option": "Hex", "string": "2C"}, "Standard", false]},
+  {"op": "From Base64", "args": {"alphabet": "A-Za-z0-9+/=", "remove_non_alphabet_chars": true, "strict_mode": false}},
+  {"op": "Gunzip", "args": {}}
+]
+
+## Example: HTML decimal entity decoding (HtmlDecode source hint)
+Input:
+$encoded = '&#73;&#69;&#88;&#32;&#40;&#78;&#101;&#119;&#45;&#79;&#98;&#106;&#101;&#99;&#116;&#32;&#78;&#101;&#116;...'
+$decoded = [System.Net.WebUtility]::HtmlDecode($encoded)
+IEX $decoded
+
+Reasoning: The pattern `&#NNN;` (decimal HTML entities) maps directly to CyberChef's `From HTML Entity` op — that op handles `&#NNN;` (decimal), `&#xNNN;` (hex), and named entities (`&amp;`, `&lt;`, etc.) in one step. The source code hint `WebUtility::HtmlDecode` is a tell — it's the .NET API specifically for this, and `From HTML Entity` is the CyberChef equivalent.
+
+DO NOT manually unroll HTML entities with `Regular expression` + `From Charcode`. That chain is fragile: a regex like `&#([0-9]+);` with output format "List matches" returns the FULL MATCH (`&#73;`, `&#69;`, ...) not the capture group, and `From Charcode` then tries to parse `&#73;` as a base-10 number, fails silently, and emits NULs. `From HTML Entity` is one op, handles all entity variants, and never has this problem.
+
+The op decodes entities in-place — the surrounding PowerShell text passes through unchanged, which is fine; the decoded `$encoded` variable becomes readable. If you want to isolate JUST the decoded payload, add a `Regular expression` op after `From HTML Entity` to extract the now-readable quoted string content.
+
+Recipe:
+[
+  {"op": "From HTML Entity", "args": []}
 ]
 
 ## Example: AES-CBC encrypted PowerShell payload
@@ -298,6 +379,29 @@ Recipe:
 [
   {"op": "From Base64", "args": {"alphabet": "A-Za-z0-9+/=", "remove_non_alphabet_chars": true, "strict_mode": false}},
   {"op": "AES Decrypt", "args": [{"option": "Hex", "string": "5a65726265726f734b65793132333435"}, {"option": "Hex", "string": "5a65726265726f734956313233343536"}, "CBC", "Raw", "Raw", {"option": "Hex", "string": ""}]}
+]
+
+## Example: ChaCha20 stream-cipher stager
+Input:
+$key   = [Convert]::FromBase64String('Sj8uHYx7allINyYVBA8eLUo/Lh2Me2pZSDcmFQQPHi0=')
+$nonce = [Convert]::FromBase64String('obLD1OX2BxgpMKGy')
+$data  = [Convert]::FromBase64String('RzQx7PMyCg8REOiWDpy8lDKz5DOo/yPV3E/FPaS13GYR98/SNOHc/bfvvee2koi+DV9GDj1kdgFrixPAqEiGVJjjqfTxkohaQZbrNGOygcVPQ44=')
+$pt = [ChaCha20Helper]::Decrypt($data, $key, $nonce)
+IEX ([System.Text.Encoding]::UTF8.GetString($pt))
+
+Reasoning: ChaCha20 stream cipher. CyberChef has a `ChaCha` op (the same op handles ChaCha20, ChaCha12, ChaCha8 via the rounds parameter). Three base64 values:
+- $key (32 bytes, 256-bit key) — passed as Base64 toggleString directly, no manual base64→hex conversion needed
+- $nonce (12 bytes for IETF ChaCha20, or 8 bytes for original spec) — also Base64 toggleString
+- $data — the ciphertext blob; this is the recipe's input
+
+Recipe is two ops: `From Base64` to decode the data blob into raw bytes, then `ChaCha` with the key/nonce as Base64 toggleStrings, counter=0, rounds="20", input format "Raw", output format "Raw". The "20" rounds value indicates ChaCha20 (as opposed to ChaCha12 / ChaCha8 — rounds = "12" / "8").
+
+For ChaCha20-Poly1305 AEAD samples (where there's an additional auth tag), use the `ChaCha20Poly1305` op instead. For Salsa20 (different cipher), use the `Salsa20` op (similar arg shape).
+
+Recipe:
+[
+  {"op": "From Base64", "args": ["A-Za-z0-9+/=", true, false]},
+  {"op": "ChaCha", "args": [{"option": "Base64", "string": "Sj8uHYx7allINyYVBA8eLUo/Lh2Me2pZSDcmFQQPHi0="}, {"option": "Base64", "string": "obLD1OX2BxgpMKGy"}, 0, "20", "Raw", "Raw"]}
 ]
 
 ## Example: Invoke-Obfuscation COMPRESS (reversed base64 + DeflateStream)
